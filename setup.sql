@@ -1,5 +1,5 @@
 -- ============================================
--- 1. DROP OLD FUNCTIONS FIRST
+-- 1. CLEANUP: DROP OLD FUNCTIONS & POLICIES
 -- ============================================
 DROP FUNCTION IF EXISTS delete_member(UUID);
 DROP FUNCTION IF EXISTS delete_paid(UUID);
@@ -7,8 +7,13 @@ DROP FUNCTION IF EXISTS delete_expired(UUID);
 DROP FUNCTION IF EXISTS sync_member_expirations();
 DROP FUNCTION IF EXISTS renew_member_subscription(UUID, INTEGER);
 
+-- Clear old policies to avoid "already exists" errors
+DROP POLICY IF EXISTS "members_all_access" ON members;
+DROP POLICY IF EXISTS "paid_all_access" ON paid;
+DROP POLICY IF EXISTS "expired_all_access" ON expired;
+
 -- ============================================
--- 2. BASE TABLES DEFINITION
+-- 2. TABLES DEFINITION
 -- ============================================
 CREATE TABLE IF NOT EXISTS members (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -39,8 +44,10 @@ CREATE TABLE IF NOT EXISTS expired (
 );
 
 -- ============================================
--- 3. RECREATE: DELETE MEMBER (all 3 tables)
+-- 3. HIERARCHICAL DELETE FUNCTIONS
 -- ============================================
+
+-- [HIERARCHY 1]: DELETE MEMBER -> also deletes Paid & Expired
 CREATE OR REPLACE FUNCTION delete_member(p_member_id UUID)
 RETURNS void AS $$
 BEGIN
@@ -49,14 +56,12 @@ BEGIN
     DELETE FROM members WHERE id = p_member_id;
     
     IF NOT FOUND THEN
-        RAISE NOTICE 'Member % not found', p_member_id;
+        RAISE NOTICE 'Member ID % not found.', p_member_id;
     END IF;
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 
--- ============================================
--- 4. RECREATE: DELETE PAID (paid + expired only)
--- ============================================
+-- [HIERARCHY 2]: DELETE PAID -> also deletes Expired (but leaves Member)
 CREATE OR REPLACE FUNCTION delete_paid(p_member_id UUID)
 RETURNS void AS $$
 BEGIN
@@ -65,9 +70,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 
--- ============================================
--- 5. RECREATE: DELETE EXPIRED (expired only)
--- ============================================
+-- [HIERARCHY 3]: DELETE EXPIRED -> only deletes Expired record
 CREATE OR REPLACE FUNCTION delete_expired(p_member_id UUID)
 RETURNS void AS $$
 BEGIN
@@ -76,7 +79,7 @@ END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 
 -- ============================================
--- 6. RECREATE: SYNC EXPIRATIONS
+-- 4. UTILITY FUNCTIONS
 -- ============================================
 CREATE OR REPLACE FUNCTION sync_member_expirations()
 RETURNS void AS $$
@@ -91,9 +94,6 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 
--- ============================================
--- 7. RECREATE: RENEW SUBSCRIPTION
--- ============================================
 CREATE OR REPLACE FUNCTION renew_member_subscription(record_id UUID, months_to_add INTEGER)
 RETURNS void AS $$
 DECLARE
@@ -105,7 +105,7 @@ BEGIN
     WHERE id = record_id;
 
     IF v_member_id IS NULL THEN
-        RAISE EXCEPTION 'Expired record % not found', record_id;
+        RAISE EXCEPTION 'Record % not found in Expired table', record_id;
     END IF;
 
     INSERT INTO paid (member_id, plan_type, start_date, expiry_date)
@@ -121,37 +121,18 @@ END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 
 -- ============================================
--- 8. POLICIES (clean slate)
+-- 5. RLS POLICIES (Allow access)
 -- ============================================
-DROP POLICY IF EXISTS "members_all_access" ON members;
-DROP POLICY IF EXISTS "paid_all_access" ON paid;
-DROP POLICY IF EXISTS "expired_all_access" ON expired;
-
 ALTER TABLE members ENABLE ROW LEVEL SECURITY;
 ALTER TABLE paid ENABLE ROW LEVEL SECURITY;
 ALTER TABLE expired ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY "members_all_access" ON members
-    FOR ALL TO anon, authenticated, service_role
-    USING (true) WITH CHECK (true);
-
-CREATE POLICY "paid_all_access" ON paid
-    FOR ALL TO anon, authenticated, service_role
-    USING (true) WITH CHECK (true);
-
-CREATE POLICY "expired_all_access" ON expired
-    FOR ALL TO anon, authenticated, service_role
-    USING (true) WITH CHECK (true);
+CREATE POLICY "members_all_access" ON members FOR ALL TO anon, authenticated, service_role USING (true) WITH CHECK (true);
+CREATE POLICY "paid_all_access" ON paid FOR ALL TO anon, authenticated, service_role USING (true) WITH CHECK (true);
+CREATE POLICY "expired_all_access" ON expired FOR ALL TO anon, authenticated, service_role USING (true) WITH CHECK (true);
 
 -- ============================================
--- 9. GRANTS
+-- 6. PERMISSIONS
 -- ============================================
-GRANT ALL ON members TO anon, authenticated, service_role;
-GRANT ALL ON paid TO anon, authenticated, service_role;
-GRANT ALL ON expired TO anon, authenticated, service_role;
-
-GRANT EXECUTE ON FUNCTION delete_member(UUID) TO anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION delete_paid(UUID) TO anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION delete_expired(UUID) TO anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION sync_member_expirations() TO anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION renew_member_subscription(UUID, INTEGER) TO anon, authenticated, service_role;
+GRANT ALL ON ALL TABLES IN SCHEMA public TO anon, authenticated, service_role;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO anon, authenticated, service_role;
